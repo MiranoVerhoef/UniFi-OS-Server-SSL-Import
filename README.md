@@ -24,7 +24,16 @@ The old files are saved in `/root/unifi-core-cert-backup`. If a repair or import
 
 A script to automatically import and update SSL certificates for your UniFi OS server (`uosserver`) from multiple certificate providers. The script supports both **Let's Encrypt via Certbot** and **acme.sh**, with DNS challenge support for all out-of-the-box DNS providers. The script stops UniFi OS Server, stores the certificate in `custom_certificates`, selects it in `local.yml` and starts the server again. It then checks that the web interface uses the new certificate and that the internal connection still works, and undoes the import if either check fails.
 
-A certificate that is active in the UniFi console (Control Plane > Console > Certificates) takes priority. The script then imports nothing, also not with `--force`, and removes its own selection from `local.yml` if there is one. Deactivate the console certificate if you want to use the imported one.
+### Choosing which certificate is used
+
+A certificate that is active in the UniFi console (Control Plane > Console > Certificates) takes priority. The script then imports nothing, also not with `--force`, and removes its own selection from `local.yml` if there is one.
+
+| You want to use | What to do |
+|---|---|
+| The console certificate | Activate it in the console, then run the script |
+| The certbot or acme.sh certificate | Deactivate the console certificate, then run the script |
+
+After an earlier import, the switch only happens when the script runs. Run it once to switch immediately, or wait for the cron job. UniFi OS Server restarts once when the certificate changes. The script does not renew console certificates.
 
 ---
 
