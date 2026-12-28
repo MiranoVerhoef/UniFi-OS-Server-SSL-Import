@@ -396,7 +396,8 @@ import_cert() {
     trap 'rm -rf "$WORK_DIR"' EXIT
     CONSOLE_CERT="$(console_cert)"
     if [[ -n "$CONSOLE_CERT" ]]; then
-        echo "A certificate is active in the UniFi console. It takes priority, so nothing is imported."
+        echo "A certificate is active in the UniFi console, so it is used. To use the certbot or acme.sh"
+        echo "certificate, deactivate it there and run this script again."
         cat "$CONSOLE_CERT" >"${WORK_DIR}/crt"
         if [[ -z "$PROBLEM" ]] && ! grep -q 'custom_certificates/unifi-os\.' "$LOCAL_YML" 2>/dev/null; then
             echo "✅ No update necessary."
