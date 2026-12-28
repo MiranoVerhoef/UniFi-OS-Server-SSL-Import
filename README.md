@@ -1,9 +1,9 @@
 # UniFi OS Server SSL Import Script 
 
-> [!WARNING]
-> **Importing certificates is currently disabled.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That makes updates from the web interface fail. If you have used this script, follow the repair steps below.
+> [!IMPORTANT]
+> **Update this script if you installed an earlier version.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That can make updates from the web interface fail. The current version stores your certificate separately and fixes an affected server on its next run, which restarts UniFi OS Server once.
 
-## Repair an existing server
+## Check or repair an existing server
 
 Take a backup or VM snapshot first. UniFi OS Server restarts during the repair.
 
@@ -11,15 +11,18 @@ Take a backup or VM snapshot first. UniFi OS Server restarts during the repair.
 wget https://raw.githubusercontent.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/refs/heads/main/unifi-osserver-ssl-import -O /usr/local/bin/unifi-osserver-ssl-import.sh
 chmod +x /usr/local/bin/unifi-osserver-ssl-import.sh
 
+# Set your domain and provider again: downloading replaced your settings
+nano -w /usr/local/bin/unifi-osserver-ssl-import.sh
+
 /usr/local/bin/unifi-osserver-ssl-import.sh --check    # report only
-/usr/local/bin/unifi-osserver-ssl-import.sh --repair   # let UniFi create a new internal certificate
+/usr/local/bin/unifi-osserver-ssl-import.sh --repair   # only repair, without importing a certificate
 ```
 
-The old files are saved in `/root/unifi-core-cert-backup`. If UniFi does not create a new certificate, they are put back. Afterwards, browsers may show a certificate warning. Remove any cron line or renewal hook that runs this script.
+The old files are saved in `/root/unifi-core-cert-backup`. If a repair or import fails, they are put back. After `--repair` alone, browsers may show a certificate warning until you import your certificate again. If an import fails, the script skips that certificate until it is renewed or you use `--force`.
 
 ---
 
-A script to automatically import and update SSL certificates for your UniFi OS server (`uosserver`) from multiple certificate providers. The script supports both **Let's Encrypt via Certbot** and **acme.sh**, with DNS challenge support for all out-of-the-box DNS providers. The script stops the UniFi controller, replaces its TLS key and certificate files with the latest certs, sets correct permissions, and then restarts the controller — ensuring your UniFi server always has a valid SSL certificate.
+A script to automatically import and update SSL certificates for your UniFi OS server (`uosserver`) from multiple certificate providers. The script supports both **Let's Encrypt via Certbot** and **acme.sh**, with DNS challenge support for all out-of-the-box DNS providers. The script stops UniFi OS Server, stores the certificate in `custom_certificates`, selects it in `local.yml` and starts the server again. It then checks that the web interface uses the new certificate and that the internal connection still works, and undoes the import if either check fails.
 
 ---
 
