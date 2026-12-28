@@ -1,11 +1,11 @@
 # UniFi OS Server SSL Import Script 
 
 > [!IMPORTANT]
-> **Update this script if you installed an earlier version.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That can make updates from the web interface fail. The current version stores your certificate separately and fixes an affected server on its next run, which restarts UniFi OS Server once.
+> **Update this script if you installed an earlier version.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That can make updates from the web interface fail. The current version stores your certificate separately and fixes an affected server on its next run. That run restarts UniFi OS Server twice: first so UniFi can create a new internal certificate, then to import yours.
 
 ## Check or repair an existing server
 
-Take a backup or VM snapshot first. UniFi OS Server restarts during the repair.
+Take a backup or VM snapshot first. UniFi OS Server restarts once during the repair, or twice if a certificate was already imported.
 
 ```bash
 wget https://raw.githubusercontent.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/refs/heads/main/unifi-osserver-ssl-import -O /usr/local/bin/unifi-osserver-ssl-import.sh

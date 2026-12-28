@@ -192,16 +192,44 @@ wait_for() {
     done
 }
 
-restore_backup() {
-    trap - INT TERM
-    echo "Restoring the previous certificate..."
-    systemctl stop uosserver || true
-    rm -f "$DEST_CERT" "$DEST_KEY"
+# Everything a repair or import can change
+MANAGED_FILES=("$DEST_CERT" "$DEST_KEY" "$CUSTOM_CERT" "$CUSTOM_KEY" "$LOCAL_YML")
+
+make_backup() {
+    BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
     local f
-    for f in "$BACKUP_DIR"/unifi-core.*; do
-        if [[ -e "$f" ]]; then cp -p "$f" "$CONFIG_DIR/" || echo "❌ Could not restore $f"; fi
+    for f in "${MANAGED_FILES[@]}"; do
+        if [[ -e "$f" ]]; then cp -p "$f" "$BACKUP_DIR/"; fi
+    done
+}
+
+rollback() {
+    trap - INT TERM
+    echo "Putting the previous files back..."
+    systemctl stop uosserver || true
+    local f
+    for f in "${MANAGED_FILES[@]}"; do
+        rm -f "$f"
+        if [[ -e "$BACKUP_DIR/$(basename "$f")" ]]; then
+            cp -p "$BACKUP_DIR/$(basename "$f")" "$f" || echo "❌ Could not restore $f"
+        fi
     done
     systemctl start uosserver || echo "❌ Could not start uosserver"
+}
+
+# UniFi does not create unifi-core.crt while local.yml selects another certificate, so local.yml
+# is left out for this start. UniFi must be stopped and a backup must exist.
+create_internal_cert() {
+    rm -f "$DEST_CERT" "$DEST_KEY" "$LOCAL_YML"
+    STARTED="$(date +%s)"
+    echo "Starting UniFi OS Server and waiting for a new internal certificate (up to ${WAIT_SECONDS}s per check)..."
+    systemctl start uosserver && wait_for new_cert_ready
+}
+
+restore_local_yml() {
+    [[ ! -e "$BACKUP_DIR/local.yml" ]] || cp -p "$BACKUP_DIR/local.yml" "$LOCAL_YML"
 }
 
 check_internal_cert() {
@@ -225,31 +253,33 @@ repair_internal_cert() {
         exit 1
     fi
 
-    BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
-    local f
-    for f in "$DEST_CERT" "$DEST_KEY"; do
-        if [[ -e "$f" ]]; then cp -p "$f" "$BACKUP_DIR/"; fi
-    done
-
+    make_backup
     echo "Stopping UniFi OS Server..."
     systemctl stop uosserver
-    trap 'restore_backup; exit 1' INT TERM
-    rm -f "$DEST_CERT" "$DEST_KEY"
-
-    STARTED="$(date +%s)"
-    echo "Starting UniFi OS Server and waiting for a new certificate (up to ${WAIT_SECONDS}s)..."
-    if ! systemctl start uosserver || ! wait_for new_cert_ready; then
-        restore_backup
-        echo "❌ UniFi did not create a usable certificate. The previous one was put back."
+    trap 'rollback; exit 1' INT TERM
+    if ! create_internal_cert; then
+        rollback
+        echo "❌ UniFi did not create a usable certificate. The previous files were put back."
         exit 1
+    fi
+
+    local connected=true
+    wait_for supervisor_connected || connected=false
+    if [[ -e "$BACKUP_DIR/local.yml" ]]; then
+        echo "Restarting UniFi OS Server with the settings in local.yml..."
+        if ! systemctl stop uosserver || ! restore_local_yml || ! STARTED="$(date +%s)" || ! systemctl start uosserver; then
+            rollback
+            echo "❌ Could not restart UniFi OS Server. The previous files were put back."
+            exit 1
+        fi
+        connected=true
+        wait_for supervisor_connected || connected=false
     fi
     trap - INT TERM
 
     openssl x509 -in "$DEST_CERT" -noout -subject -enddate
     echo "The old files are in $BACKUP_DIR"
-    if ! wait_for supervisor_connected; then
+    if [[ "$connected" == false ]]; then
         echo "⚠️  New certificate created, but 'Supervisor connected' was not logged yet."
         echo "   Check: journalctl -u uosserver -f"
         exit 1
@@ -297,23 +327,7 @@ install_import() {
         (umask 077 && cat "$KEY_FILE" >"$CUSTOM_KEY") &&
         chmod 600 "$CUSTOM_CERT" "$CUSTOM_KEY" &&
         write_local_yml &&
-        chown -R uosserver:uosserver "$CUSTOM_DIR" "$(dirname "$LOCAL_YML")" || return 1
-    # Older versions of this script put the domain certificate here
-    if [[ -n "$PROBLEM" ]]; then rm -f "$DEST_CERT" "$DEST_KEY"; fi
-}
-
-rollback_import() {
-    trap - INT TERM
-    echo "Undoing the import..."
-    systemctl stop uosserver || true
-    local f
-    for f in "$DEST_CERT" "$DEST_KEY" "$CUSTOM_CERT" "$CUSTOM_KEY" "$LOCAL_YML"; do
-        rm -f "$f"
-        if [[ -e "$BACKUP_DIR/$(basename "$f")" ]]; then
-            cp -p "$BACKUP_DIR/$(basename "$f")" "$f" || echo "❌ Could not restore $f"
-        fi
-    done
-    systemctl start uosserver || echo "❌ Could not start uosserver"
+        chown -R uosserver:uosserver "$CUSTOM_DIR" "$(dirname "$LOCAL_YML")"
 }
 
 import_cert() {
@@ -364,31 +378,35 @@ import_cert() {
         echo "❌ A UniFi OS update is running. Try again when it has finished."; exit 1
     fi
 
-    BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
-    for f in "$DEST_CERT" "$DEST_KEY" "$CUSTOM_CERT" "$CUSTOM_KEY" "$LOCAL_YML"; do
-        if [[ -e "$f" ]]; then cp -p "$f" "$BACKUP_DIR/"; fi
-    done
-
+    make_backup
     echo "Stopping UniFi OS Server..."
     systemctl stop uosserver
-    trap 'rollback_import; exit 1' INT TERM
-    STARTED="$(date +%s)"
+    trap 'rollback; exit 1' INT TERM
     local failure=""
-    if ! install_import; then
-        failure="the files could not be installed"
-    else
-        echo "Starting UniFi OS Server and checking it (up to ${WAIT_SECONDS}s per check)..."
-        if ! systemctl start uosserver; then failure="UniFi OS Server did not start"
-        elif ! wait_for new_cert_ready; then failure="UniFi did not create a usable internal certificate"
+    # Older versions of this script put the domain certificate in unifi-core.crt. UniFi has to
+    # replace it before local.yml is written.
+    if [[ -n "$PROBLEM" ]]; then
+        if ! create_internal_cert; then failure="UniFi did not create a usable internal certificate"
         elif ! wait_for supervisor_connected; then failure="the supervisor did not connect"
-        elif ! wait_for web_serves_new_cert; then failure="the web interface does not use the new certificate; check Control Plane > Console > Certificates"
+        elif ! systemctl stop uosserver || ! restore_local_yml; then failure="UniFi OS Server could not be restarted"
+        fi
+    fi
+    if [[ -z "$failure" ]]; then
+        STARTED="$(date +%s)"
+        if ! install_import; then
+            failure="the files could not be installed"
+        else
+            echo "Starting UniFi OS Server and checking it (up to ${WAIT_SECONDS}s per check)..."
+            if ! systemctl start uosserver; then failure="UniFi OS Server did not start"
+            elif ! wait_for new_cert_ready; then failure="the internal certificate is not usable"
+            elif ! wait_for supervisor_connected; then failure="the supervisor did not connect"
+            elif ! wait_for web_serves_new_cert; then failure="the web interface does not use the new certificate; check Control Plane > Console > Certificates"
+            fi
         fi
     fi
     if [[ -n "$failure" ]]; then
         journalctl -u uosserver --since "@$STARTED" --no-pager 2>/dev/null | grep 'peer certificate' | tail -2 || true
-        rollback_import
+        rollback
         mkdir -p "$CUSTOM_DIR" && fingerprint <"${WORK_DIR}/crt" >"$FAILED_MARK"
         echo "❌ Import failed: ${failure}. The previous files were put back."
         exit 1
