@@ -25,19 +25,30 @@ LOGGING=true
 LOGFILE="/var/log/unifi-os-server-ssl-import.log"
 ############################################################################################
 
+#Fixed paths and settings:
+CONFIG_DIR="${CONFIG_DIR:-/home/uosserver/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config}"
+DEST_KEY="${CONFIG_DIR}/unifi-core.key"
+DEST_CERT="${CONFIG_DIR}/unifi-core.crt"
+BACKUP_ROOT="${BACKUP_ROOT:-/root/unifi-core-cert-backup}"
+WAIT_SECONDS="${WAIT_SECONDS:-300}"
+MODE="import"
+
 set -euo pipefail
 
 # Parse arguments
 for arg in "$@"; do
     case $arg in
+        --check) MODE="check" ;;
+        --repair) MODE="repair" ;;
         --force) FORCE=true ;;
         --verbose) VERBOSE=true ;;
         --no-log) LOGGING=false ;;
         --provider=*) CERT_PROVIDER="${arg#*=}" ;;
         --dns=*) DNS_PROVIDER="${arg#*=}" ;;
+        --server|letsencrypt) ;; # Accepted because older README examples used it; has no effect
         *)
             echo "Unknown argument: $arg"
-            echo "Usage: $0 [--force] [--verbose] [--no-log] [--provider=certbot|acme] [--dns=cloudflare|hetzner]"
+            echo "Usage: $0 [--check | --repair] [--force] [--verbose] [--no-log] [--provider=certbot|acme] [--dns=cloudflare|hetzner]"
             exit 1
             ;;
     esac
@@ -60,217 +71,121 @@ else
     fi
 fi
 
-# Function to run commands cleanly
-run_command() {
-    if [[ "$VERBOSE" == true ]]; then
-        "$@"
-    else
-        "$@" &> /dev/null
+# --- Internal certificate check and repair ---
+# UniFi OS Server uses unifi-core.crt for its internal connection to 127.0.0.1. Updates from
+# the web UI fail when that file holds a certificate for a domain, or an expired one.
+
+# Prints why the internal certificate is unusable, or nothing if it is fine
+cert_problem() {
+    if ! openssl x509 -in "$DEST_CERT" -noout 2>/dev/null; then
+        echo "missing or unreadable"
+    elif ! openssl x509 -in "$DEST_CERT" -noout -checkend 0 >/dev/null; then
+        echo "expired"
+    elif ! openssl x509 -in "$DEST_CERT" -noout -checkip 127.0.0.1 | grep -q 'does match'; then
+        echo "not valid for 127.0.0.1"
     fi
 }
 
-# Function to get certificate directory based on provider
-get_cert_dir() {
-    case "$CERT_PROVIDER" in
-        "certbot")
-            echo "${CERTBOT_CONFIG_DIR}/live/${UNIFI_HOSTNAME}"
-            ;;
-        "acme")
-            # acme.sh uses separate directories for RSA and ECC certificates
-            local rsa_dir="${ACME_HOME}/${UNIFI_HOSTNAME}"
-            local ecc_dir="${ACME_HOME}/${UNIFI_HOSTNAME}_ecc"
-
-            # Prefer RSA when both certificate types are present
-            if [[ -d "$rsa_dir" ]]; then
-                echo "$rsa_dir"
-            elif [[ -d "$ecc_dir" ]]; then
-                echo "$ecc_dir"
-            else
-                echo "❌ No acme.sh certificate directory found for ${UNIFI_HOSTNAME}" >&2
-                echo "   Checked directories:" >&2
-                echo "   - $rsa_dir" >&2
-                echo "   - $ecc_dir" >&2
-                exit 1
-            fi
-            ;;
-        *)
-            echo "❌ Unknown certificate provider: $CERT_PROVIDER" >&2
-            exit 1
-            ;;
-    esac
+new_cert_ready() {
+    [[ -s "$DEST_CERT" && -s "$DEST_KEY" && -z "$(cert_problem)" ]] || return 1
+    [[ "$(openssl x509 -in "$DEST_CERT" -noout -pubkey 2>/dev/null)" == "$(openssl pkey -in "$DEST_KEY" -pubout 2>/dev/null)" ]]
 }
 
-# Function to get certificate file paths based on provider
-get_cert_files() {
-    local cert_dir="$1"
-    case "$CERT_PROVIDER" in
-        "certbot")
-            CERT_FILE="${cert_dir}/cert.pem"
-            CHAIN_FILE="${cert_dir}/chain.pem"
-            KEY_FILE="${cert_dir}/privkey.pem"
-            ;;
-        "acme")
-            CERT_FILE="${cert_dir}/fullchain.cer"
-            CHAIN_FILE="${cert_dir}/ca.cer"
-
-            # Check for different key file naming patterns in acme.sh
-            if [[ -f "${cert_dir}/${UNIFI_HOSTNAME}.key" ]]; then
-                KEY_FILE="${cert_dir}/${UNIFI_HOSTNAME}.key"
-            elif [[ -f "${cert_dir}/private.key" ]]; then
-                KEY_FILE="${cert_dir}/private.key"
-            else
-                echo "❌ No private key file found in ${cert_dir}" >&2
-                echo "   Searched for: ${UNIFI_HOSTNAME}.key and private.key" >&2
-                exit 1
-            fi
-            ;;
-    esac
+supervisor_connected() {
+    journalctl -u uosserver --since "@$STARTED" --no-pager 2>/dev/null | grep 'Supervisor connected' >/dev/null
 }
 
-# Function to validate provider configuration
-validate_provider_config() {
-    case "$CERT_PROVIDER" in
-        "certbot")
-            if [[ ! -d "$CERTBOT_CONFIG_DIR" ]]; then
-                echo "❌ Certbot configuration directory not found: $CERTBOT_CONFIG_DIR"
-                exit 1
-            fi
-            ;;
-        "acme")
-            if [[ ! -d "$ACME_HOME" ]]; then
-                echo "❌ acme.sh home directory not found: $ACME_HOME"
-                echo "   Please install acme.sh first: curl https://get.acme.sh | sh"
-                exit 1
-            fi
-            ;;
-        *)
-            echo "❌ Unsupported certificate provider: $CERT_PROVIDER"
-            echo "   Supported providers: certbot, acme"
-            exit 1
-            ;;
-    esac
+wait_for() {
+    local end=$((SECONDS + WAIT_SECONDS))
+    until "$1"; do
+        (( SECONDS < end )) || return 1
+        sleep 2
+    done
+}
+
+restore_backup() {
+    trap - INT TERM
+    echo "Restoring the previous certificate..."
+    systemctl stop uosserver || true
+    rm -f "$DEST_CERT" "$DEST_KEY"
+    local f
+    for f in "$BACKUP_DIR"/unifi-core.*; do
+        if [[ -e "$f" ]]; then cp -p "$f" "$CONFIG_DIR/" || echo "❌ Could not restore $f"; fi
+    done
+    systemctl start uosserver || echo "❌ Could not start uosserver"
+}
+
+check_internal_cert() {
+    if [[ ! -d "$CONFIG_DIR" ]]; then
+        echo "❌ UniFi OS config folder not found (are you root?): $CONFIG_DIR"
+        exit 1
+    fi
+    openssl x509 -in "$DEST_CERT" -noout -subject -enddate 2>/dev/null || true
+    PROBLEM="$(cert_problem)"
+    if [[ -z "$PROBLEM" ]]; then
+        echo "✅ The internal certificate is fine."
+    else
+        echo "⚠️  The internal certificate (unifi-core.crt) is ${PROBLEM}. UniFi OS updates can fail."
+    fi
+}
+
+repair_internal_cert() {
+    if [[ $EUID -ne 0 ]]; then echo "❌ Run --repair as root."; exit 1; fi
+    if pgrep -f next-uos-installer >/dev/null; then
+        echo "❌ A UniFi OS update is running. Try again when it has finished."
+        exit 1
+    fi
+
+    BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
+    local f
+    for f in "$DEST_CERT" "$DEST_KEY"; do
+        if [[ -e "$f" ]]; then cp -p "$f" "$BACKUP_DIR/"; fi
+    done
+
+    echo "Stopping UniFi OS Server..."
+    systemctl stop uosserver
+    trap 'restore_backup; exit 1' INT TERM
+    rm -f "$DEST_CERT" "$DEST_KEY"
+
+    STARTED="$(date +%s)"
+    echo "Starting UniFi OS Server and waiting for a new certificate (up to ${WAIT_SECONDS}s)..."
+    if ! systemctl start uosserver || ! wait_for new_cert_ready; then
+        restore_backup
+        echo "❌ UniFi did not create a usable certificate. The previous one was put back."
+        exit 1
+    fi
+    trap - INT TERM
+
+    openssl x509 -in "$DEST_CERT" -noout -subject -enddate
+    echo "The old files are in $BACKUP_DIR"
+    if ! wait_for supervisor_connected; then
+        echo "⚠️  New certificate created, but 'Supervisor connected' was not logged yet."
+        echo "   Check: journalctl -u uosserver -f"
+        exit 1
+    fi
+    echo "✅ Repaired. The supervisor is connected, so updates should work again."
 }
 
 echo "=============================="
 echo " UniFi SSL Import Script"
 echo " Run at: $(date)"
-echo " Provider: $CERT_PROVIDER"
-if [[ "$CERT_PROVIDER" == "acme" ]]; then
-    echo " DNS Provider: $DNS_PROVIDER"
-fi
-echo " Logging: $LOGGING"
+echo " Mode: $MODE"
 echo "=============================="
 
-if [[ "$FORCE" == true ]]; then
-    echo "⚠️  FORCE mode enabled: Will replace certificate even if unchanged."
-fi
-
-# Validate provider configuration
-validate_provider_config
-
-# Get certificate directory and files
-CERT_DIR=$(get_cert_dir)
-get_cert_files "$CERT_DIR"
-
-DEST_KEY="/home/uosserver/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config/unifi-core.key"
-DEST_CERT="/home/uosserver/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config/unifi-core.crt"
-COMBINED_MD5_FILE="${CERT_DIR}/cert_bundle.md5"
-
-echo "Checking required certificate files in ${CERT_DIR}..."
-if [[ ! -f "$KEY_FILE" ]]; then
-    echo "❌ Missing private key file: $KEY_FILE. Aborting."
-    exit 1
-fi
-
-if [[ "$CERT_PROVIDER" == "certbot" ]]; then
-    if [[ ! -f "$CERT_FILE" || ! -f "$CHAIN_FILE" ]]; then
-        echo "❌ Missing certificate files. Aborting."
+check_internal_cert
+case "$MODE" in
+    check)
+        if [[ -n "$PROBLEM" ]]; then echo "Run again with --repair to fix it."; exit 10; fi
+        ;;
+    repair)
+        if [[ -n "$PROBLEM" ]]; then repair_internal_cert; else echo "Nothing to repair."; fi
+        ;;
+    import)
+        echo "❌ Importing is disabled: it replaced the internal certificate and broke UniFi OS updates."
+        echo "   Nothing was changed."
+        if [[ -n "$PROBLEM" ]]; then echo "   Run this script with --repair to fix this server."; fi
         exit 1
-    fi
-else
-    if [[ ! -f "$CERT_FILE" ]]; then
-        echo "❌ Missing certificate file: $CERT_FILE. Aborting."
-        exit 1
-    fi
-fi
-echo "✅ All required files found."
-
-# Calculate checksum based on provider
-if [[ "$CERT_PROVIDER" == "certbot" ]]; then
-    CURRENT_SUM=$(cat "$KEY_FILE" "$CERT_FILE" "$CHAIN_FILE" | md5sum | awk '{print $1}')
-else
-    CURRENT_SUM=$(cat "$KEY_FILE" "$CERT_FILE" | md5sum | awk '{print $1}')
-fi
-echo "Current cert bundle MD5: $CURRENT_SUM"
-
-if [[ "$FORCE" == false && -f "${COMBINED_MD5_FILE}" ]]; then
-    OLD_SUM=$(<"${COMBINED_MD5_FILE}")
-    echo "Previous cert bundle MD5: $OLD_SUM"
-
-    if [[ "$CURRENT_SUM" == "$OLD_SUM" ]]; then
-        echo "✅ Certificate unchanged. No update necessary."
-        exit 0
-    fi
-fi
-
-echo "Certificate changed or --force used. Proceeding with update."
-
-# Stop UniFi controller (cleanly)
-echo -n "Stopping UniFi Controller... "
-run_command systemctl stop uosserver
-echo "done."
-
-# Backup existing files
-if [[ -f "${DEST_KEY}" ]]; then
-    echo -n " Backing up key... "
-    run_command cp -v "${DEST_KEY}" "${DEST_KEY}.bak"
-    echo "✅"
-fi
-
-if [[ -f "${DEST_CERT}" ]]; then
-    echo -n " Backing up cert... "
-    run_command cp -v "${DEST_CERT}" "${DEST_CERT}.bak"
-    echo "✅"
-fi
-
-# Copy key
-echo -n "Installing new key... "
-run_command cp -v "$KEY_FILE" "$DEST_KEY"
-echo "✅"
-
-# Handle certificate installation based on provider
-echo -n "Installing new certificate... "
-if [[ "$CERT_PROVIDER" == "certbot" ]]; then
-    # Combine cert and chain for certbot
-    if [[ "$VERBOSE" == true ]]; then
-        cat "$CERT_FILE" "$CHAIN_FILE" > "$DEST_CERT"
-    else
-        cat "$CERT_FILE" "$CHAIN_FILE" > "$DEST_CERT" 2>/dev/null
-    fi
-else
-    # For acme.sh, fullchain.cer already contains both cert and chain
-    run_command cp -v "$CERT_FILE" "$DEST_CERT"
-fi
-echo "✅"
-
-# Set permissions
-echo -n "Setting permissions... "
-chmod 640 "${DEST_KEY}" "${DEST_CERT}"
-chown root:uosserver "${DEST_KEY}" "${DEST_CERT}" 2>/dev/null || echo "chown failed"
-echo "✅"
-
-# Save new checksum
-echo "$CURRENT_SUM" > "${COMBINED_MD5_FILE}"
-echo "Updated cert checksum saved."
-
-# Show cert details
-echo "Installed cert details:"
-openssl x509 -in "${DEST_CERT}" -noout -subject -issuer -serial -enddate
-
-# Restart controller
-echo -n "Starting UniFi Controller... "
-run_command systemctl start uosserver
-echo "done."
-
-echo "✅ Done! SSL cert installed and controller restarted."
-exit 0
+        ;;
+esac

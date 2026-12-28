@@ -1,5 +1,24 @@
 # UniFi OS Server SSL Import Script 
 
+> [!WARNING]
+> **Importing certificates is currently disabled.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That makes updates from the web interface fail. If you have used this script, follow the repair steps below.
+
+## Repair an existing server
+
+Take a backup or VM snapshot first. UniFi OS Server restarts during the repair.
+
+```bash
+wget https://raw.githubusercontent.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/refs/heads/main/unifi-osserver-ssl-import -O /usr/local/bin/unifi-osserver-ssl-import.sh
+chmod +x /usr/local/bin/unifi-osserver-ssl-import.sh
+
+/usr/local/bin/unifi-osserver-ssl-import.sh --check    # report only
+/usr/local/bin/unifi-osserver-ssl-import.sh --repair   # let UniFi create a new internal certificate
+```
+
+The old files are saved in `/root/unifi-core-cert-backup`. If UniFi does not create a new certificate, they are put back. Afterwards, browsers may show a certificate warning. Remove any cron line or renewal hook that runs this script.
+
+---
+
 A script to automatically import and update SSL certificates for your UniFi OS server (`uosserver`) from multiple certificate providers. The script supports both **Let's Encrypt via Certbot** and **acme.sh**, with DNS challenge support for all out-of-the-box DNS providers. The script stops the UniFi controller, replaces its TLS key and certificate files with the latest certs, sets correct permissions, and then restarts the controller — ensuring your UniFi server always has a valid SSL certificate.
 
 ---
@@ -15,7 +34,6 @@ A script to automatically import and update SSL certificates for your UniFi OS s
   - `--verbose` for detailed logs and command output
   - `--provider=certbot|acme` to specify certificate provider
   - `--dns=cloudflare` to specify DNS provider (for acme.sh)
-  - `--server letsencrypt` to use Letsencrypt #7 (for acme.sh)
 - **Safety Features**: Creates backups of existing key and cert files before updating
 - **Comprehensive Logging**: Logs actions to `/var/log/unifi-ssl-import.log`
 - **Graceful Operation**: Clean stop/start of the UniFi controller
@@ -177,10 +195,10 @@ You can override the configuration using command line arguments:
 /usr/local/bin/unifi-osserver-ssl-import.sh --provider=certbot
 
 # Use acme.sh with Hetzner DNS
-/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --server letsencrypt --dns=hetzner
+/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --dns=hetzner
 
 # Use acme.sh with Cloudflare DNS
-/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --server letsencrypt --dns=cloudflare
+/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --dns=cloudflare
 # Force certificate reinstallation
 /usr/local/bin/unifi-osserver-ssl-import.sh --force
 
@@ -188,15 +206,16 @@ You can override the configuration using command line arguments:
 /usr/local/bin/unifi-osserver-ssl-import.sh --verbose
 
 # Combine multiple options
-/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --server letsencrypt --dns=hetzner --verbose --force
+/usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --dns=hetzner --verbose --force
 ```
 
 ### Available Options:
+- `--check` – Report whether the internal certificate is broken (changes nothing)
+- `--repair` – Repair the internal certificate
 - `--provider=certbot|acme` – Specify certificate provider
 - `--dns=cloudflare|hetzner` – Specify DNS provider (for acme.sh only)
 - `--verbose` – Show detailed output of what the script is doing
 - `--force` – Force reimport of certificate even if it hasn't changed
-- `--server letsencrypt` - uses Letsencrypt instead of zerossl
 
 ---
 
@@ -229,7 +248,7 @@ acme.sh automatically installs its own cron job for renewal. You only need to ad
 
 ```cron
 # Check for certificate updates twice a day
-5 */12 * * * root /usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --server letsencrypt --dns=hetzner >> /home/import_log.txt 2>&1
+5 */12 * * * root /usr/local/bin/unifi-osserver-ssl-import.sh --provider=acme --dns=hetzner >> /home/import_log.txt 2>&1
 ```
 
 ### Provider-agnostic approach:
