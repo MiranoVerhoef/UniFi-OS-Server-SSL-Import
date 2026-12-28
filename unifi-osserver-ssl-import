@@ -34,6 +34,7 @@ CUSTOM_DIR="${DATA_DIR}/custom_certificates"
 CUSTOM_CERT="${CUSTOM_DIR}/unifi-os.crt"
 CUSTOM_KEY="${CUSTOM_DIR}/unifi-os.key"
 LOCAL_YML="${CONFIG_DIR}/overrides/local.yml"
+SETTINGS_YAML="${CONFIG_DIR}/settings.yaml"
 FAILED_MARK="${CUSTOM_DIR}/.import-failed"
 WEB_PORT="${WEB_PORT:-11443}"
 BACKUP_ROOT="${BACKUP_ROOT:-/root/unifi-core-cert-backup}"
@@ -296,7 +297,14 @@ fingerprint() { openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
 web_serves_new_cert() {
     local served
     served="$(timeout 10 openssl s_client -connect "127.0.0.1:${WEB_PORT}" -servername "$UNIFI_HOSTNAME" </dev/null 2>/dev/null | fingerprint)"
-    [[ -n "$served" && "$served" == "$(fingerprint <"$CUSTOM_CERT")" ]]
+    [[ -n "$served" && "$served" == "$(fingerprint <"${WORK_DIR}/crt")" ]]
+}
+
+# Prints the path of the certificate that is active in the UniFi console, or nothing
+console_cert() {
+    local id
+    id="$(sed -nE "s/^activeCertId:[[:space:]]*[\"']?([0-9A-Za-z-]+).*/\1/p" "$SETTINGS_YAML" 2>/dev/null)" || true
+    if [[ -n "$id" && -f "${CONFIG_DIR}/${id}.crt" ]]; then echo "${CONFIG_DIR}/${id}.crt"; fi
 }
 
 local_yml_ok() {
@@ -321,7 +329,22 @@ write_local_yml() {
     mkdir -p "$(dirname "$LOCAL_YML")" && cat "$tmp" >"$LOCAL_YML"
 }
 
+# Removes only the crt and key set by this script, so the console certificate is used
+clear_local_yml() {
+    [[ -f "$LOCAL_YML" ]] || return 0
+    local tmp="${WORK_DIR}/local.yml"
+    awk '
+        /^ssl:/ { header = $0; in_ssl = 1; next }
+        in_ssl && /custom_certificates\/unifi-os\.(crt|key)/ { next }
+        in_ssl && /^[^[:space:]#]/ { header = ""; in_ssl = 0 }
+        header != "" && NF { print header; header = "" }
+        { print }
+    ' "$LOCAL_YML" >"$tmp" || return 1
+    if [[ -s "$tmp" ]]; then cat "$tmp" >"$LOCAL_YML"; else rm -f "$LOCAL_YML"; fi
+}
+
 install_import() {
+    if [[ -n "$CONSOLE_CERT" ]]; then clear_local_yml; return; fi
     mkdir -p "$CUSTOM_DIR" &&
         cat "${WORK_DIR}/crt" >"$CUSTOM_CERT" &&
         (umask 077 && cat "$KEY_FILE" >"$CUSTOM_KEY") &&
@@ -330,8 +353,8 @@ install_import() {
         chown -R uosserver:uosserver "$CUSTOM_DIR" "$(dirname "$LOCAL_YML")"
 }
 
-import_cert() {
-    if [[ $EUID -ne 0 ]]; then echo "❌ Run this script as root."; exit 1; fi
+# Reads the certbot or acme.sh certificate and refuses anything that cannot work
+prepare_import() {
     validate_provider_config
     CERT_DIR="$(get_cert_dir)"
     get_cert_files "$CERT_DIR"
@@ -341,8 +364,6 @@ import_cert() {
     done
     if [[ "$CERT_PROVIDER" == certbot && ! -f "$CHAIN_FILE" ]]; then echo "❌ Missing file: $CHAIN_FILE"; exit 1; fi
 
-    WORK_DIR="$(mktemp -d)"
-    trap 'rm -rf "$WORK_DIR"' EXIT
     if [[ "$CERT_PROVIDER" == certbot ]]; then
         cat "$CERT_FILE" "$CHAIN_FILE" >"${WORK_DIR}/crt"
     else
@@ -363,16 +384,32 @@ import_cert() {
         echo "❌ Cannot safely edit the ssl: line in $LOCAL_YML. Nothing was changed."; exit 1
     fi
 
-    if [[ "$FORCE" == false ]]; then
-        if [[ -z "$PROBLEM" ]] && cmp -s "${WORK_DIR}/crt" "$CUSTOM_CERT" && cmp -s "$KEY_FILE" "$CUSTOM_KEY" && local_yml_ok; then
-            echo "✅ Certificate unchanged. No update necessary."
+    if [[ "$FORCE" == false && -z "$PROBLEM" ]] && cmp -s "${WORK_DIR}/crt" "$CUSTOM_CERT" && cmp -s "$KEY_FILE" "$CUSTOM_KEY" && local_yml_ok; then
+        echo "✅ Certificate unchanged. No update necessary."
+        exit 0
+    fi
+}
+
+import_cert() {
+    if [[ $EUID -ne 0 ]]; then echo "❌ Run this script as root."; exit 1; fi
+    WORK_DIR="$(mktemp -d)"
+    trap 'rm -rf "$WORK_DIR"' EXIT
+    CONSOLE_CERT="$(console_cert)"
+    if [[ -n "$CONSOLE_CERT" ]]; then
+        echo "A certificate is active in the UniFi console. It takes priority, so nothing is imported."
+        cat "$CONSOLE_CERT" >"${WORK_DIR}/crt"
+        if [[ -z "$PROBLEM" ]] && ! grep -q 'custom_certificates/unifi-os\.' "$LOCAL_YML" 2>/dev/null; then
+            echo "✅ No update necessary."
             exit 0
         fi
-        # Do not restart UniFi on every cron run for a certificate that already failed
-        if [[ "$(cat "$FAILED_MARK" 2>/dev/null)" == "$(fingerprint <"${WORK_DIR}/crt")" ]]; then
-            echo "❌ This certificate failed to import before. Use --force to try again."
-            exit 1
-        fi
+    else
+        prepare_import
+    fi
+
+    # Do not restart UniFi on every cron run for a certificate that already failed
+    if [[ "$FORCE" == false && "$(cat "$FAILED_MARK" 2>/dev/null)" == "$(fingerprint <"${WORK_DIR}/crt")" ]]; then
+        echo "❌ This certificate failed to import before. Use --force to try again."
+        exit 1
     fi
     if pgrep -f next-uos-installer >/dev/null; then
         echo "❌ A UniFi OS update is running. Try again when it has finished."; exit 1
@@ -400,7 +437,7 @@ import_cert() {
             if ! systemctl start uosserver; then failure="UniFi OS Server did not start"
             elif ! wait_for new_cert_ready; then failure="the internal certificate is not usable"
             elif ! wait_for supervisor_connected; then failure="the supervisor did not connect"
-            elif ! wait_for web_serves_new_cert; then failure="the web interface does not use the new certificate; check Control Plane > Console > Certificates"
+            elif ! wait_for web_serves_new_cert; then failure="the web interface does not use the expected certificate"
             fi
         fi
     fi
@@ -413,9 +450,9 @@ import_cert() {
     fi
     trap - INT TERM
     rm -f "$FAILED_MARK"
-    openssl x509 -in "$CUSTOM_CERT" -noout -subject -issuer -enddate
+    openssl x509 -in "${WORK_DIR}/crt" -noout -subject -issuer -enddate
     echo "The old files are in $BACKUP_DIR"
-    echo "✅ Done. The web interface uses the new certificate and the supervisor is connected."
+    echo "✅ Done. The web interface uses this certificate and the supervisor is connected."
 }
 
 echo "=============================="
