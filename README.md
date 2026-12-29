@@ -1,5 +1,7 @@
 # UniFi OS Server SSL Import Script 
 
+[![Update Release Asset](https://github.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/actions/workflows/update-release-asset.yml/badge.svg)](https://github.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/actions/workflows/update-release-asset.yml)
+
 > [!IMPORTANT]
 > **Update this script if you installed an earlier version.** Earlier versions replaced `unifi-core.crt`, which UniFi OS Server also uses for its internal connection to `127.0.0.1`. That can make updates from the web interface fail. The current version stores your certificate separately and fixes an affected server on its next run. That run restarts UniFi OS Server twice: first so UniFi can create a new internal certificate, then to import yours.
 
