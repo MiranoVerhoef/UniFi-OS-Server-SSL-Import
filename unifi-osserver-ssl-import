@@ -23,16 +23,9 @@ VERBOSE=false
 LOGGING=true
 #Logfile location:
 LOGFILE="/var/log/unifi-os-server-ssl-import.log"
-#Tell when a newer version of this script is available (contacts GitHub, installs nothing):
-UPDATE_CHECK=true
 ############################################################################################
 
-#Raise this with every change users should know about:
-SCRIPT_VERSION="2.0.0"
-
 #Fixed paths and settings:
-PROJECT_URL="https://github.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import"
-UPDATE_URL="${UPDATE_URL:-https://raw.githubusercontent.com/MiranoVerhoef/UniFi-OS-Server-SSL-Import/refs/heads/main/unifi-osserver-ssl-import}"
 CONFIG_DIR="${CONFIG_DIR:-/home/uosserver/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config}"
 DEST_KEY="${CONFIG_DIR}/unifi-core.key"
 DEST_CERT="${CONFIG_DIR}/unifi-core.crt"
@@ -463,31 +456,12 @@ import_cert() {
     echo "✅ Done. The web interface uses this certificate and the supervisor is connected."
 }
 
-# Only reports. A failed check is ignored, so it can never stop an import.
-check_for_update() {
-    [[ "$UPDATE_CHECK" == true ]] || return 0
-    local remote="" latest newest
-    if command -v curl >/dev/null; then
-        remote="$(timeout 5 curl -fsL "$UPDATE_URL" 2>/dev/null)" || return 0
-    elif command -v wget >/dev/null; then
-        remote="$(timeout 5 wget -q --tries=1 -O - "$UPDATE_URL" 2>/dev/null)" || return 0
-    fi
-    latest="$(sed -nE 's/^SCRIPT_VERSION="([0-9]+(\.[0-9]+)*)"$/\1/p' <<<"$remote")"
-    newest="$(printf '%s\n' "$SCRIPT_VERSION" "$latest" | sort -V | tail -n 1)"
-    if [[ -n "$latest" && "$latest" != "$SCRIPT_VERSION" && "$newest" == "$latest" ]]; then
-        echo "ℹ️  A newer version of this script is available: ${latest} (you have ${SCRIPT_VERSION})."
-        echo "   ${PROJECT_URL}"
-        echo "   Downloading it replaces the settings at the top of the script, so note them first."
-    fi
-}
-
 echo "=============================="
-echo " UniFi SSL Import Script ${SCRIPT_VERSION}"
+echo " UniFi SSL Import Script"
 echo " Run at: $(date)"
 echo " Mode: $MODE"
 echo "=============================="
 
-if [[ "$MODE" != repair ]]; then check_for_update; fi
 check_internal_cert
 case "$MODE" in
     check)
