@@ -231,6 +231,10 @@ You can override the configuration using command line arguments:
 - `--verbose` – Show detailed output of what the script is doing
 - `--force` – Force reimport of certificate even if it hasn't changed, or if it failed before
 
+### Update check
+
+On a normal run and with `--check`, the script looks on GitHub for a newer version of itself and prints a message if there is one. It never installs anything. If GitHub cannot be reached, the script continues as usual. Set `UPDATE_CHECK=false` at the top of the script to turn this off.
+
 ---
 
 
